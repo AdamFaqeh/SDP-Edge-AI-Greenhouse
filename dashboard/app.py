@@ -33,7 +33,7 @@ CLASSIFIER_PRESETS = {
 }
 
 PREDICTED_PRESETS = {
-    "none": {"tag": "stable_30_60m", "delta": {}},
+    "none": {"tag": "stable", "delta": {}},
     "soil dry": {"tag": "incoming_dry_soil", "delta": {"Soil Moisture (%)": -16.0}},
     "high heat": {"tag": "incoming_high_heat", "delta": {"Temp BME280 (C)": +6.5}},
     "high humidity": {"tag": "incoming_high_humidity", "delta": {"RH BME280 (%)": +18.0}},
@@ -41,6 +41,14 @@ PREDICTED_PRESETS = {
         "tag": "incoming_burning",
         "delta": {"PM2.5 (ug/m3)": +190.0, "TVOC (ppb)": +420.0, "CO2 SCD41 (ppm)": +650.0},
     },
+}
+
+DEVICE_PRED_MAP = {
+    "incoming_dry_soil": "soil dry",
+    "incoming_heat": "high heat",
+    "incoming_high_heat": "high heat",
+    "incoming_high_humidity": "high humidity",
+    "incoming_burning": "burning",
 }
 
 
@@ -65,7 +73,7 @@ def _parse_json_response(resp: requests.Response):
     return json.loads(text)
 
 
-@st.cache_data(ttl=10, show_spinner=False)
+@st.cache_data(ttl=4, show_spinner=False)
 def cached_get(webhook_url: str, action: str, limit: int = 30):
     params = {"action": action}
     if action == "telemetry":
@@ -116,6 +124,13 @@ def normalize_telemetry(items: List[Dict]) -> List[Dict]:
         row["ts_label"] = f"{stamp[-8:]} #{idx+1}"
         conds = it.get("current_conditions") or []
         row["label"] = ", ".join(conds) if isinstance(conds, list) and conds else str(it.get("label", "normal"))
+        pred_conds = it.get("predicted_conditions") or []
+        if isinstance(pred_conds, list):
+            row["predicted_conditions"] = [str(c) for c in pred_conds if c]
+        elif pred_conds:
+            row["predicted_conditions"] = [str(pred_conds)]
+        else:
+            row["predicted_conditions"] = []
         row["active_relays"] = it.get("active_relays") or []
         row["override_seq"] = int(it.get("override_seq", 0) or 0)
         row["preds"] = it.get("preds") or {}
@@ -141,6 +156,7 @@ def fallback_rows() -> List[Dict]:
             "PM10 (ug/m3)": round(29.0 + 4.0 * abs(math.sin(p)), 1),
             "Soil Moisture (%)": round(49.0 + 2.0 * math.cos(p * 0.3), 1),
             "label": "normal",
+            "predicted_conditions": [],
             "active_relays": [],
             "override_seq": 0,
             "preds": {},
@@ -166,7 +182,7 @@ def apply_injection(row: Dict, clf_choice: str) -> Dict:
     return out
 
 
-def compute_forecast_30_60m(current_row: Dict, pred_choice: str, device_preds: Dict) -> pd.DataFrame:
+def compute_forecast(current_row: Dict, pred_choice: str, device_preds: Dict) -> pd.DataFrame:
     deltas = PREDICTED_PRESETS[pred_choice]["delta"]
     horizons = [30, 35, 40, 45, 50, 55, 60]
     recs = []
@@ -204,15 +220,18 @@ st.session_state.setdefault("show_history_table", True)
 st.session_state.setdefault("telegram_log", [])
 st.session_state.setdefault("last_alert_sig", "")
 st.session_state.setdefault("override_synced_seq", -1)
+st.session_state.setdefault("auto_refresh", True)
 
 # App title & top sync controls
-title_col, btn_col = st.columns([4, 1], vertical_alignment="center")
+title_col, ref_col, tog_col = st.columns([3.2, 1, 1], vertical_alignment="center")
 with title_col:
     st.title("Edge-AI Greenhouse")
-with btn_col:
+with ref_col:
     if st.button("Refresh Now", use_container_width=True):
         cached_get.clear()
         st.rerun()
+with tog_col:
+    st.session_state.auto_refresh = st.toggle("Auto 5s", value=st.session_state.auto_refresh)
 
 live_rows = []
 remote_ov = {"seq": 0, "clf_choice": "normal", "pred_choice": "none"}
@@ -251,9 +270,16 @@ if pred_choice not in PREDICTED_PRESETS:
     pred_choice = "none"
 
 latest = history[-1]
+device_pred_conds = latest.get("predicted_conditions") or []
+device_pred_choice = next(
+    (DEVICE_PRED_MAP[c] for c in device_pred_conds if c in DEVICE_PRED_MAP),
+    "none",
+)
+effective_pred_choice = pred_choice if pred_choice != "none" else device_pred_choice
+
 current_row = apply_injection(latest, clf_choice)
-forecast_df = compute_forecast_30_60m(current_row, pred_choice, latest.get("preds") or {})
-active_autos = compute_automation(current_row, clf_choice, pred_choice, latest.get("active_relays") or [])
+forecast_df = compute_forecast(current_row, effective_pred_choice, latest.get("preds") or {})
+active_autos = compute_automation(current_row, clf_choice, effective_pred_choice, latest.get("active_relays") or [])
 active_names = {item.replace(" ON", "").strip().upper() for item in active_autos}
 
 if backend_err:
@@ -271,7 +297,7 @@ alert_sig = "|".join(active_autos)
 if active_autos and alert_sig != st.session_state.last_alert_sig and bindings:
     selected_name = st.session_state.get("selected_binding_name")
     binding = next((b for b in bindings if b["name"] == selected_name), bindings[0])
-    msg = f"[SDP2] Automation active: {', '.join(active_autos)} | State={clf_choice} | Pred={pred_choice}"
+    msg = f"[SDP2] Automation active: {', '.join(active_autos)} | State={clf_choice} | Pred={effective_pred_choice}"
     status = send_telegram_alert(binding, msg)
     st.session_state.telegram_log.insert(0, f"{time.strftime('%H:%M:%S')} — {status}")
     st.session_state.last_alert_sig = alert_sig
@@ -292,10 +318,11 @@ with left_col:
 with right_col:
     st.subheader("Condition & Forecast")
     clf_info = CLASSIFIER_PRESETS[clf_choice]
-    pred_info = PREDICTED_PRESETS[pred_choice]
+    pred_info = PREDICTED_PRESETS[effective_pred_choice]
+    raw_pred_tag = ", ".join(device_pred_conds) if device_pred_conds else pred_info["tag"]
     c1, c2 = st.columns(2)
     c1.metric("Current Condition", clf_info["label"], f"{clf_info['conf']*100:.0f}% conf")
-    c2.metric("Future Predicted (30–60m)", pred_info["tag"], pred_choice)
+    c2.metric("Future Predicted", raw_pred_tag, effective_pred_choice)
 
     st.divider()
     st.subheader("Active Actuators")
@@ -373,7 +400,7 @@ inj_c1, inj_c2 = st.columns(2)
 clf_opts = list(CLASSIFIER_PRESETS.keys())
 pred_opts = list(PREDICTED_PRESETS.keys())
 clf_inject = inj_c1.selectbox("Classifier (Current)", clf_opts, index=clf_opts.index(clf_choice))
-pred_inject = inj_c2.selectbox("Predicted (30–60m)", pred_opts, index=pred_opts.index(pred_choice))
+pred_inject = inj_c2.selectbox("Predicted", pred_opts, index=pred_opts.index(effective_pred_choice))
 
 if st.button("Inject"):
     st.session_state.last_alert_sig = ""
@@ -392,4 +419,9 @@ if st.button("Inject"):
             st.success(f"Queued override seq={new_seq} for Pico W upload window")
         except Exception as e:
             st.error(f"Inject failed: {e}")
+    st.rerun()
+
+# Auto-refresh every 5s when enabled
+if st.session_state.auto_refresh and WEBHOOK_URL:
+    time.sleep(5)
     st.rerun()
