@@ -25,31 +25,42 @@ PARAM_META = [
 
 CLASSIFIER_PRESETS = {
     "normal": {"label": "normal", "conf": 0.94},
-    "soil dry": {"label": "dry_soil", "conf": 0.91},
-    "high heat": {"label": "high_heat", "conf": 0.89},
-    "high humidity": {"label": "high_humidity", "conf": 0.90},
-    "burning": {"label": "burning_smoke", "conf": 0.97},
-    "night": {"label": "night_dark", "conf": 0.93},
+    "soil dry": {"label": "dry soil", "conf": 0.91},
+    "high heat": {"label": "high heat", "conf": 0.89},
+    "high humidity": {"label": "high humidity", "conf": 0.90},
+    "burning": {"label": "burning smoke", "conf": 0.97},
+    "night": {"label": "night dark", "conf": 0.93},
 }
 
 PREDICTED_PRESETS = {
     "none": {"tag": "stable", "delta": {}},
-    "soil dry": {"tag": "incoming_dry_soil", "delta": {"Soil Moisture (%)": -16.0}},
-    "high heat": {"tag": "incoming_high_heat", "delta": {"Temp BME280 (C)": +6.5}},
-    "high humidity": {"tag": "incoming_high_humidity", "delta": {"RH BME280 (%)": +18.0}},
+    "soil dry": {"tag": "incoming dry soil", "delta": {"Soil Moisture (%)": -16.0}},
+    "high heat": {"tag": "incoming high heat", "delta": {"Temp BME280 (C)": +6.5}},
+    "high humidity": {"tag": "incoming high humidity", "delta": {"RH BME280 (%)": +18.0}},
     "burning": {
-        "tag": "incoming_burning",
+        "tag": "incoming burning",
         "delta": {"PM2.5 (ug/m3)": +190.0, "TVOC (ppb)": +420.0, "CO2 SCD41 (ppm)": +650.0},
     },
 }
 
 DEVICE_PRED_MAP = {
     "incoming_dry_soil": "soil dry",
+    "incoming dry soil": "soil dry",
     "incoming_heat": "high heat",
+    "incoming heat": "high heat",
     "incoming_high_heat": "high heat",
+    "incoming high heat": "high heat",
+    "incoming_high_humid": "high humidity",
+    "incoming high humid": "high humidity",
     "incoming_high_humidity": "high humidity",
+    "incoming high humidity": "high humidity",
     "incoming_burning": "burning",
+    "incoming burning": "burning",
 }
+
+
+def clean_label(val: str) -> str:
+    return " ".join(str(val or "").replace("_", " ").split()).strip()
 
 
 def get_secret(key: str, default: str = "") -> str:
@@ -123,12 +134,15 @@ def normalize_telemetry(items: List[Dict]) -> List[Dict]:
         stamp = str(it.get("timestamp") or it.get("_received_at") or f"row_{idx}")
         row["ts_label"] = f"{stamp[-8:]} #{idx+1}"
         conds = it.get("current_conditions") or []
-        row["label"] = ", ".join(conds) if isinstance(conds, list) and conds else str(it.get("label", "normal"))
+        if isinstance(conds, list) and conds:
+            row["label"] = ", ".join(clean_label(c) for c in conds if c)
+        else:
+            row["label"] = clean_label(it.get("label", "normal")) or "normal"
         pred_conds = it.get("predicted_conditions") or []
         if isinstance(pred_conds, list):
-            row["predicted_conditions"] = [str(c) for c in pred_conds if c]
+            row["predicted_conditions"] = [clean_label(c) for c in pred_conds if c]
         elif pred_conds:
-            row["predicted_conditions"] = [str(pred_conds)]
+            row["predicted_conditions"] = [clean_label(pred_conds)]
         else:
             row["predicted_conditions"] = []
         row["active_relays"] = it.get("active_relays") or []
@@ -259,8 +273,8 @@ history = live_rows if using_live else fallback_rows()
 remote_seq = int(remote_ov.get("seq", 0) or 0)
 if remote_seq != st.session_state.override_synced_seq:
     st.session_state.override_synced_seq = remote_seq
-    st.session_state.clf_choice = remote_ov.get("clf_choice", "normal")
-    st.session_state.pred_choice = remote_ov.get("pred_choice", "none")
+    st.session_state.clf_choice = clean_label(remote_ov.get("clf_choice", "normal"))
+    st.session_state.pred_choice = clean_label(remote_ov.get("pred_choice", "none"))
 
 clf_choice = st.session_state.get("clf_choice", "normal")
 pred_choice = st.session_state.get("pred_choice", "none")
@@ -270,7 +284,7 @@ if pred_choice not in PREDICTED_PRESETS:
     pred_choice = "none"
 
 latest = history[-1]
-device_pred_conds = latest.get("predicted_conditions") or []
+device_pred_conds = [clean_label(c) for c in (latest.get("predicted_conditions") or []) if c]
 device_pred_choice = next(
     (DEVICE_PRED_MAP[c] for c in device_pred_conds if c in DEVICE_PRED_MAP),
     "none",
@@ -297,7 +311,10 @@ alert_sig = "|".join(active_autos)
 if active_autos and alert_sig != st.session_state.last_alert_sig and bindings:
     selected_name = st.session_state.get("selected_binding_name")
     binding = next((b for b in bindings if b["name"] == selected_name), bindings[0])
-    msg = f"[SDP2] Automation active: {', '.join(active_autos)} | State={clf_choice} | Pred={effective_pred_choice}"
+    msg = (
+        f"[SDP2] Automation active: {', '.join(active_autos)} | "
+        f"State={clean_label(clf_choice)} | Pred={clean_label(effective_pred_choice)}"
+    )
     status = send_telegram_alert(binding, msg)
     st.session_state.telegram_log.insert(0, f"{time.strftime('%H:%M:%S')} — {status}")
     st.session_state.last_alert_sig = alert_sig
@@ -320,9 +337,8 @@ with right_col:
     clf_info = CLASSIFIER_PRESETS[clf_choice]
     pred_info = PREDICTED_PRESETS[effective_pred_choice]
     raw_pred_tag = ", ".join(device_pred_conds) if device_pred_conds else pred_info["tag"]
-    c1, c2 = st.columns(2)
-    c1.metric("Current Condition", clf_info["label"], f"{clf_info['conf']*100:.0f}% conf")
-    c2.metric("Future Predicted", raw_pred_tag, effective_pred_choice)
+    st.metric("Current Condition", clean_label(clf_info["label"]), f"{clf_info['conf']*100:.0f}% conf")
+    st.metric("Future Predicted", clean_label(raw_pred_tag), clean_label(effective_pred_choice))
 
     st.divider()
     st.subheader("Active Actuators")
