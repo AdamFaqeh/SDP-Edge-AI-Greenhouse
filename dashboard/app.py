@@ -8,7 +8,7 @@ import pandas as pd
 import requests
 import streamlit as st
 
-st.set_page_config(page_title="SDP2 Edge-AI Greenhouse", layout="wide")
+st.set_page_config(page_title="Edge-AI Greenhouse", layout="wide")
 
 PARAM_META = [
     ("CO2 SCD41 (ppm)", "CO2 Concentration", "ppm"),
@@ -57,45 +57,63 @@ WEBHOOK_URL = get_secret("GSHEET_WEBHOOK_URL")
 BOT_TOKEN = get_secret("TELEGRAM_BOT_TOKEN")
 
 
-def api_get(action: str, extra: Dict = None):
-    if not WEBHOOK_URL:
-        return None
+def _parse_json_response(resp: requests.Response):
+    resp.raise_for_status()
+    text = resp.text.strip()
+    if text.startswith("<!DOCTYPE") or text.startswith("<html"):
+        raise RuntimeError("Apps Script returned HTML (check Web App access is 'Anyone' and redeployed).")
+    return json.loads(text)
+
+
+@st.cache_data(ttl=10, show_spinner=False)
+def cached_get(webhook_url: str, action: str, limit: int = 30):
     params = {"action": action}
-    if extra:
-        params.update(extra)
-    r = requests.get(WEBHOOK_URL, params=params, timeout=10)
-    r.raise_for_status()
-    return r.json()
+    if action == "telemetry":
+        params["limit"] = limit
+    r = requests.get(webhook_url, params=params, timeout=12, allow_redirects=True)
+    return _parse_json_response(r)
 
 
 def api_post(payload: Dict):
     if not WEBHOOK_URL:
         return None
-    r = requests.post(WEBHOOK_URL, data=json.dumps(payload), headers={"Content-Type": "application/json"}, timeout=10)
-    r.raise_for_status()
-    return r.json()
+    r = requests.post(
+        WEBHOOK_URL,
+        data=json.dumps(payload),
+        headers={"Content-Type": "text/plain; charset=utf-8"},
+        timeout=12,
+        allow_redirects=True,
+    )
+    data = _parse_json_response(r)
+    cached_get.clear()
+    return data
 
 
 def send_telegram_alert(binding: Dict[str, str], message: str) -> str:
     chat_id = (binding.get("chat_id") or "").strip()
-    if BOT_TOKEN and chat_id:
-        try:
-            url = f"https://api.telegram.org/bot{BOT_TOKEN}/sendMessage"
-            resp = requests.post(url, data={"chat_id": chat_id, "text": message}, timeout=8)
-            if resp.status_code == 200:
-                return f"Sent to {binding['name']} ({binding['phone']})"
-            return f"Telegram HTTP {resp.status_code} for {binding['name']}"
-        except Exception as exc:
-            return f"Telegram error for {binding['name']}: {exc}"
-    return f"Queued for {binding['name']} ({binding['phone']}) [add TELEGRAM_BOT_TOKEN & chat_id]"
+    if not BOT_TOKEN:
+        return f"Queued for {binding['name']} ({binding['phone']}) [missing TELEGRAM_BOT_TOKEN]"
+    if not chat_id:
+        return f"Skipped {binding['name']} ({binding['phone']}) [missing chat_id]"
+    try:
+        url = f"https://api.telegram.org/bot{BOT_TOKEN}/sendMessage"
+        resp = requests.post(url, data={"chat_id": chat_id, "text": message}, timeout=10)
+        if resp.status_code == 200:
+            return f"Sent to {binding['name']} ({chat_id})"
+        return f"Telegram HTTP {resp.status_code}: {resp.text[:120]}"
+    except Exception as exc:
+        return f"Telegram error for {binding['name']}: {exc}"
 
 
 def normalize_telemetry(items: List[Dict]) -> List[Dict]:
     rows = []
-    for it in items:
+    for idx, it in enumerate(items):
+        if not isinstance(it, dict):
+            continue
         reading = it.get("reading") if isinstance(it.get("reading"), dict) else it
         row = {k: float(reading.get(k, 0.0) or 0.0) for k, *_ in PARAM_META}
-        row["ts"] = str(it.get("timestamp") or it.get("_received_at") or "")[-8:]
+        stamp = str(it.get("timestamp") or it.get("_received_at") or f"row_{idx}")
+        row["ts_label"] = f"{stamp[-8:]} #{idx+1}"
         conds = it.get("current_conditions") or []
         row["label"] = ", ".join(conds) if isinstance(conds, list) and conds else str(it.get("label", "normal"))
         row["active_relays"] = it.get("active_relays") or []
@@ -111,7 +129,7 @@ def fallback_rows() -> List[Dict]:
     for i in range(15):
         p = i * 0.35
         out.append({
-            "ts": time.strftime("%H:%M:%S", time.localtime(now - (15 - i) * 15)),
+            "ts_label": f"{time.strftime('%H:%M:%S', time.localtime(now - (15 - i) * 15))} #{i+1}",
             "CO2 SCD41 (ppm)": round(540 + 40 * math.sin(p), 1),
             "TVOC (ppb)": round(115 + 15 * math.cos(p), 1),
             "Temp BME280 (C)": round(29.8 + 1.2 * math.sin(p * 0.6), 1),
@@ -168,7 +186,12 @@ def compute_forecast_30_60m(current_row: Dict, pred_choice: str, device_preds: D
 
 def compute_automation(current_row: Dict, clf_choice: str, pred_choice: str, device_relays: List[str]) -> List[str]:
     active = {str(r).upper() for r in device_relays}
-    if clf_choice in ("high heat", "burning") or pred_choice in ("high heat", "burning") or current_row["Temp BME280 (C)"] >= 36.0 or current_row["PM2.5 (ug/m3)"] >= 150.0:
+    if (
+        clf_choice in ("high heat", "burning")
+        or pred_choice in ("high heat", "burning")
+        or current_row["Temp BME280 (C)"] >= 36.0
+        or current_row["PM2.5 (ug/m3)"] >= 150.0
+    ):
         active.add("FAN")
     if clf_choice == "soil dry" or pred_choice == "soil dry" or current_row["Soil Moisture (%)"] < 30.0:
         active.add("PUMP")
@@ -180,8 +203,17 @@ def compute_automation(current_row: Dict, clf_choice: str, pred_choice: str, dev
 st.session_state.setdefault("show_history_table", True)
 st.session_state.setdefault("telegram_log", [])
 st.session_state.setdefault("last_alert_sig", "")
+st.session_state.setdefault("override_synced_seq", -1)
 
-# Load live telemetry & shared override from Apps Script
+# App title & top sync controls
+title_col, btn_col = st.columns([4, 1], vertical_alignment="center")
+with title_col:
+    st.title("Edge-AI Greenhouse")
+with btn_col:
+    if st.button("Refresh Now", use_container_width=True):
+        cached_get.clear()
+        st.rerun()
+
 live_rows = []
 remote_ov = {"seq": 0, "clf_choice": "normal", "pred_choice": "none"}
 bindings = []
@@ -189,20 +221,30 @@ backend_err = ""
 
 if WEBHOOK_URL:
     try:
-        raw_items = api_get("telemetry", {"limit": 30}) or []
-        live_rows = normalize_telemetry(raw_items)
-        ov_res = api_get("override")
+        raw_items = cached_get(WEBHOOK_URL, "telemetry", 30)
+        if isinstance(raw_items, list):
+            live_rows = normalize_telemetry(raw_items)
+        ov_res = cached_get(WEBHOOK_URL, "override", 30)
         if isinstance(ov_res, dict):
             remote_ov = ov_res
-        b_res = api_get("bindings")
+        b_res = cached_get(WEBHOOK_URL, "bindings", 30)
         if isinstance(b_res, list):
             bindings = b_res
     except Exception as e:
         backend_err = str(e)
 
-history = live_rows if live_rows else fallback_rows()
-clf_choice = st.session_state.get("clf_choice", remote_ov.get("clf_choice", "normal"))
-pred_choice = st.session_state.get("pred_choice", remote_ov.get("pred_choice", "none"))
+using_live = len(live_rows) > 0
+history = live_rows if using_live else fallback_rows()
+
+# Follow remote override seq whenever it advances
+remote_seq = int(remote_ov.get("seq", 0) or 0)
+if remote_seq != st.session_state.override_synced_seq:
+    st.session_state.override_synced_seq = remote_seq
+    st.session_state.clf_choice = remote_ov.get("clf_choice", "normal")
+    st.session_state.pred_choice = remote_ov.get("pred_choice", "none")
+
+clf_choice = st.session_state.get("clf_choice", "normal")
+pred_choice = st.session_state.get("pred_choice", "none")
 if clf_choice not in CLASSIFIER_PRESETS:
     clf_choice = "normal"
 if pred_choice not in PREDICTED_PRESETS:
@@ -212,13 +254,19 @@ latest = history[-1]
 current_row = apply_injection(latest, clf_choice)
 forecast_df = compute_forecast_30_60m(current_row, pred_choice, latest.get("preds") or {})
 active_autos = compute_automation(current_row, clf_choice, pred_choice, latest.get("active_relays") or [])
+active_names = {item.replace(" ON", "").strip().upper() for item in active_autos}
 
 if backend_err:
     st.caption(f"Sheets sync warning: {backend_err}")
 elif not WEBHOOK_URL:
     st.caption("Set GSHEET_WEBHOOK_URL in Streamlit Secrets to pull live Pico W data.")
+else:
+    st.caption(
+        f"Source: {'LIVE Google Sheets (sheet)' if using_live else 'Fallback demo'} "
+        f"| Rows: {len(history)} | Latest ov_seq: {remote_seq}"
+    )
 
-# Telegram alert when automation state changes to active
+# Telegram alert on active state transition
 alert_sig = "|".join(active_autos)
 if active_autos and alert_sig != st.session_state.last_alert_sig and bindings:
     selected_name = st.session_state.get("selected_binding_name")
@@ -230,13 +278,11 @@ if active_autos and alert_sig != st.session_state.last_alert_sig and bindings:
 elif not active_autos:
     st.session_state.last_alert_sig = ""
 
-# 1. Top automation banner (blank when nothing is ON)
+# 1. Top automation banner
 if active_autos:
     st.success(" • ".join(active_autos))
-else:
-    st.empty()
 
-# 2. Equal Left / Right split (Soil Raw omitted)
+# 2. Equal Left / Right split
 left_col, right_col = st.columns(2, gap="large")
 with left_col:
     st.subheader("Sensor Parameters")
@@ -252,13 +298,16 @@ with right_col:
     c2.metric("Future Predicted (30–60m)", pred_info["tag"], pred_choice)
 
     st.divider()
-    st.caption("Remaining Forecast Targets (60-min Horizon)")
-    end_row = forecast_df.iloc[-1]
-    for key, label, unit in PARAM_META:
-        if key in ("Soil Moisture (%)", "Temp BME280 (C)", "RH BME280 (%)", "PM2.5 (ug/m3)"):
-            continue
-        delta = float(end_row[key]) - float(current_row[key])
-        st.markdown(f"**{label}:** {end_row[key]:.1f} {unit} (`{delta:+.1f}`)")
+    st.subheader("Active Actuators")
+    if active_autos:
+        st.markdown("\n".join(f"* **{name}**" for name in active_autos))
+    else:
+        st.caption("No actuators currently ON.")
+
+    a1, a2, a3 = st.columns(3)
+    a1.metric("Fan", "ON" if "FAN" in active_names else "OFF")
+    a2.metric("Pump", "ON" if "PUMP" in active_names else "OFF")
+    a3.metric("Lights", "ON" if "LIGHTS" in active_names else "OFF")
 
 st.divider()
 
@@ -269,46 +318,56 @@ hist_df = pd.DataFrame(history)
 if view_mode == "prediction":
     st.line_chart(forecast_df.set_index("horizon_min")[["Temp BME280 (C)", "RH BME280 (%)", "Soil Moisture (%)", "PM2.5 (ug/m3)"]])
 elif view_mode == "classify":
-    st.line_chart(hist_df.set_index("ts")[["CO2 SCD41 (ppm)", "TVOC (ppb)", "PM2.5 (ug/m3)", "Light (lx)"]])
+    st.line_chart(hist_df.set_index("ts_label")[["CO2 SCD41 (ppm)", "TVOC (ppb)", "PM2.5 (ug/m3)", "Light (lx)"]])
 elif view_mode == "history":
-    st.line_chart(hist_df.set_index("ts")[[k for k, *_ in PARAM_META]])
+    st.line_chart(hist_df.set_index("ts_label")[[k for k, *_ in PARAM_META]])
 else:
-    st.line_chart(hist_df.tail(10).set_index("ts")[["Temp BME280 (C)", "RH BME280 (%)", "Soil Moisture (%)", "PM2.5 (ug/m3)"]])
+    st.line_chart(hist_df.tail(10).set_index("ts_label")[["Temp BME280 (C)", "RH BME280 (%)", "Soil Moisture (%)", "PM2.5 (ug/m3)"]])
     toggle_label = f"Shows History: {'On' if st.session_state.show_history_table else 'Off'}"
     if st.button(toggle_label):
         st.session_state.show_history_table = not st.session_state.show_history_table
         st.rerun()
     if st.session_state.show_history_table:
-        cols = ["ts", "label"] + [k for k, *_ in PARAM_META]
+        cols = ["ts_label", "label"] + [k for k, *_ in PARAM_META]
         st.dataframe(hist_df[cols].tail(10), use_container_width=True, hide_index=True)
 
 st.divider()
 
-# 4. Telegram contact bindings (persisted in Google Sheets)
+# 4. Telegram contact bindings
 st.subheader("Telegram Alert Contacts")
 phone_input = st.text_area("Phone Number", height=68, placeholder="+60123456789")
 name_input = st.text_input("Bind Name", placeholder="e.g. Adam / Duty")
-chat_id_input = st.text_input("Optional Telegram chat_id", placeholder="e.g. 123456789")
+chat_id_input = st.text_input("Optional Telegram chat_id", placeholder="e.g. 1097285424")
 
-if st.button("Save Contact Binding"):
+c_save, c_test = st.columns(2)
+if c_save.button("Save Contact Binding"):
     if phone_input.strip() and name_input.strip() and WEBHOOK_URL:
-        api_post({
-            "action": "save_binding",
-            "name": name_input.strip(),
-            "phone": phone_input.strip(),
-            "chat_id": chat_id_input.strip(),
-        })
-        st.success(f"Saved {name_input.strip()}")
-        st.rerun()
+        try:
+            api_post({
+                "action": "save_binding",
+                "name": name_input.strip(),
+                "phone": phone_input.strip(),
+                "chat_id": chat_id_input.strip(),
+            })
+            st.success(f"Saved {name_input.strip()}")
+            st.rerun()
+        except Exception as e:
+            st.error(f"Save failed: {e}")
 
 names = [b["name"] for b in bindings]
-st.selectbox("Saved Contacts", options=names if names else ["No contacts saved"], key="selected_binding_name")
+selected_contact = st.selectbox("Saved Contacts", options=names if names else ["No contacts saved"], key="selected_binding_name")
+
+if c_test.button("Send Test Alert") and bindings:
+    binding = next((b for b in bindings if b["name"] == selected_contact), bindings[0])
+    status = send_telegram_alert(binding, "[SDP2] Test alert from Streamlit Cloud.")
+    st.session_state.telegram_log.insert(0, f"{time.strftime('%H:%M:%S')} — {status}")
+
 for log_line in st.session_state.telegram_log[:5]:
     st.caption(log_line)
 
 st.divider()
 
-# 5. Demo Inject (writes shared override seq for Pico W upload window)
+# 5. Demo Inject
 st.subheader("Demo Inject")
 inj_c1, inj_c2 = st.columns(2)
 clf_opts = list(CLASSIFIER_PRESETS.keys())
@@ -317,15 +376,20 @@ clf_inject = inj_c1.selectbox("Classifier (Current)", clf_opts, index=clf_opts.i
 pred_inject = inj_c2.selectbox("Predicted (30–60m)", pred_opts, index=pred_opts.index(pred_choice))
 
 if st.button("Inject"):
-    st.session_state.clf_choice = clf_inject
-    st.session_state.pred_choice = pred_inject
     st.session_state.last_alert_sig = ""
     if WEBHOOK_URL:
-        res = api_post({
-            "action": "set_override",
-            "clf_choice": clf_inject,
-            "pred_choice": pred_inject,
-            "ttl_s": 180,
-        })
-        st.success(f"Queued override seq={res.get('override', {}).get('seq', '?')} for Pico W upload window")
+        try:
+            res = api_post({
+                "action": "set_override",
+                "clf_choice": clf_inject,
+                "pred_choice": pred_inject,
+                "ttl_s": 180,
+            })
+            new_seq = int((res or {}).get("override", {}).get("seq", 0) or 0)
+            st.session_state.override_synced_seq = new_seq
+            st.session_state.clf_choice = clf_inject
+            st.session_state.pred_choice = pred_inject
+            st.success(f"Queued override seq={new_seq} for Pico W upload window")
+        except Exception as e:
+            st.error(f"Inject failed: {e}")
     st.rerun()
