@@ -84,8 +84,8 @@ def _parse_json_response(resp: requests.Response):
     return json.loads(text)
 
 
-@st.cache_data(ttl=4, show_spinner=False)
-def cached_get(webhook_url: str, action: str, limit: int = 30):
+@st.cache_data(ttl=2, show_spinner=False)
+def cached_get(webhook_url: str, action: str, limit: int = 50):
     params = {"action": action}
     if action == "telemetry":
         params["limit"] = limit
@@ -124,6 +124,14 @@ def send_telegram_alert(binding: Dict[str, str], message: str) -> str:
         return f"Telegram error for {binding['name']}: {exc}"
 
 
+def normalize_relays(val) -> List[str]:
+    if isinstance(val, list):
+        return [str(x).strip().upper() for x in val if str(x).strip()]
+    if isinstance(val, str) and val.strip():
+        return [x.strip().upper() for x in val.split(",") if x.strip()]
+    return []
+
+
 def normalize_telemetry(items: List[Dict]) -> List[Dict]:
     rows = []
     for idx, it in enumerate(items):
@@ -132,6 +140,9 @@ def normalize_telemetry(items: List[Dict]) -> List[Dict]:
         reading = it.get("reading") if isinstance(it.get("reading"), dict) else it
         row = {k: float(reading.get(k, 0.0) or 0.0) for k, *_ in PARAM_META}
         stamp = str(it.get("timestamp") or it.get("_received_at") or f"row_{idx}")
+        ts_parsed = pd.to_datetime(stamp, errors="coerce")
+        row["ts_raw"] = stamp
+        row["ts_dt"] = ts_parsed
         row["ts_label"] = f"{stamp[-8:]} #{idx+1}"
         conds = it.get("current_conditions") or []
         if isinstance(conds, list) and conds:
@@ -145,10 +156,16 @@ def normalize_telemetry(items: List[Dict]) -> List[Dict]:
             row["predicted_conditions"] = [clean_label(pred_conds)]
         else:
             row["predicted_conditions"] = []
-        row["active_relays"] = it.get("active_relays") or []
+        row["active_relays"] = normalize_relays(it.get("active_relays"))
         row["override_seq"] = int(it.get("override_seq", 0) or 0)
         row["preds"] = it.get("preds") or {}
         rows.append(row)
+
+    if rows and any(pd.notna(r.get("ts_dt")) for r in rows):
+        rows.sort(key=lambda r: (pd.isna(r.get("ts_dt")), r.get("ts_dt")))
+    for i, r in enumerate(rows):
+        stamp = str(r.get("ts_raw") or f"row_{i}")
+        r["ts_label"] = f"{stamp[-8:]} #{i+1}"
     return rows
 
 
@@ -157,8 +174,11 @@ def fallback_rows() -> List[Dict]:
     out = []
     for i in range(15):
         p = i * 0.35
+        ts_str = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(now - (15 - i) * 15))
         out.append({
-            "ts_label": f"{time.strftime('%H:%M:%S', time.localtime(now - (15 - i) * 15))} #{i+1}",
+            "ts_raw": ts_str,
+            "ts_dt": pd.to_datetime(ts_str),
+            "ts_label": f"{ts_str[-8:]} #{i+1}",
             "CO2 SCD41 (ppm)": round(540 + 40 * math.sin(p), 1),
             "TVOC (ppb)": round(115 + 15 * math.cos(p), 1),
             "Temp BME280 (C)": round(29.8 + 1.2 * math.sin(p * 0.6), 1),
@@ -175,24 +195,6 @@ def fallback_rows() -> List[Dict]:
             "override_seq": 0,
             "preds": {},
         })
-    return out
-
-
-def apply_injection(row: Dict, clf_choice: str) -> Dict:
-    out = dict(row)
-    if clf_choice == "soil dry":
-        out["Soil Moisture (%)"] = 22.0
-    elif clf_choice == "high heat":
-        out["Temp BME280 (C)"] = 39.5
-    elif clf_choice == "high humidity":
-        out["RH BME280 (%)"] = 92.0
-    elif clf_choice == "burning":
-        out["PM2.5 (ug/m3)"] = 240.0
-        out["PM10 (ug/m3)"] = 310.0
-        out["TVOC (ppb)"] = 780.0
-        out["CO2 SCD41 (ppm)"] = 1650.0
-    elif clf_choice == "night":
-        out["Light (lx)"] = 8.0
     return out
 
 
@@ -214,19 +216,16 @@ def compute_forecast(current_row: Dict, pred_choice: str, device_preds: Dict) ->
     return pd.DataFrame(recs)
 
 
-def compute_automation(current_row: Dict, clf_choice: str, pred_choice: str, device_relays: List[str]) -> List[str]:
-    active = {str(r).upper() for r in device_relays}
-    if (
-        clf_choice in ("high heat", "burning")
-        or pred_choice in ("high heat", "burning")
-        or current_row["Temp BME280 (C)"] >= 36.0
-        or current_row["PM2.5 (ug/m3)"] >= 150.0
-    ):
-        active.add("FAN")
-    if clf_choice == "soil dry" or pred_choice == "soil dry" or current_row["Soil Moisture (%)"] < 30.0:
-        active.add("PUMP")
-    if clf_choice == "night" and current_row["Light (lx)"] < 30.0:
-        active.add("LIGHTS")
+def compute_automation(latest_row: Dict, clf_choice: str, pred_choice: str, using_live: bool) -> List[str]:
+    # Always mirror the latest device-reported relays first; never carry forward stale ONs
+    active = set(normalize_relays(latest_row.get("active_relays")))
+    if not using_live:
+        if clf_choice in ("high heat", "burning") or pred_choice in ("high heat", "burning"):
+            active.add("FAN")
+        if clf_choice == "soil dry" or pred_choice == "soil dry":
+            active.add("PUMP")
+        if clf_choice == "night":
+            active.add("LIGHTS")
     return [f"{name} ON" for name in sorted(active)]
 
 
@@ -254,13 +253,13 @@ backend_err = ""
 
 if WEBHOOK_URL:
     try:
-        raw_items = cached_get(WEBHOOK_URL, "telemetry", 30)
+        raw_items = cached_get(WEBHOOK_URL, "telemetry", 50)
         if isinstance(raw_items, list):
             live_rows = normalize_telemetry(raw_items)
-        ov_res = cached_get(WEBHOOK_URL, "override", 30)
+        ov_res = cached_get(WEBHOOK_URL, "override", 50)
         if isinstance(ov_res, dict):
             remote_ov = ov_res
-        b_res = cached_get(WEBHOOK_URL, "bindings", 30)
+        b_res = cached_get(WEBHOOK_URL, "bindings", 50)
         if isinstance(b_res, list):
             bindings = b_res
     except Exception as e:
@@ -283,6 +282,7 @@ if clf_choice not in CLASSIFIER_PRESETS:
 if pred_choice not in PREDICTED_PRESETS:
     pred_choice = "none"
 
+# Strictly latest row for live KPIs & actuators
 latest = history[-1]
 device_pred_conds = [clean_label(c) for c in (latest.get("predicted_conditions") or []) if c]
 device_pred_choice = next(
@@ -291,9 +291,9 @@ device_pred_choice = next(
 )
 effective_pred_choice = pred_choice if pred_choice != "none" else device_pred_choice
 
-current_row = apply_injection(latest, clf_choice)
+current_row = dict(latest)
 forecast_df = compute_forecast(current_row, effective_pred_choice, latest.get("preds") or {})
-active_autos = compute_automation(current_row, clf_choice, effective_pred_choice, latest.get("active_relays") or [])
+active_autos = compute_automation(latest, clf_choice, effective_pred_choice, using_live)
 active_names = {item.replace(" ON", "").strip().upper() for item in active_autos}
 
 if backend_err:
@@ -303,7 +303,7 @@ elif not WEBHOOK_URL:
 else:
     st.caption(
         f"Source: {'LIVE Google Sheets (sheet)' if using_live else 'Fallback demo'} "
-        f"| Rows: {len(history)} | Latest ov_seq: {remote_seq}"
+        f"| Latest sample: {latest.get('ts_raw')} | ov_seq: {remote_seq} | dev_ov: {latest.get('override_seq', 0)}"
     )
 
 # Telegram alert on active state transition
@@ -325,23 +325,24 @@ elif not active_autos:
 if active_autos:
     st.success(" • ".join(active_autos))
 
-# 2. Equal Left / Right split
+# 2. Equal Left / Right split — LATEST values only
 left_col, right_col = st.columns(2, gap="large")
 with left_col:
-    st.subheader("Sensor Parameters")
+    st.subheader("Sensor Parameters (Latest)")
     for key, label, unit in PARAM_META:
         st.markdown(f"**{label}:** {current_row[key]:.1f} {unit}")
 
 with right_col:
-    st.subheader("Condition & Forecast")
+    st.subheader("Condition & Forecast (Latest)")
     clf_info = CLASSIFIER_PRESETS[clf_choice]
     pred_info = PREDICTED_PRESETS[effective_pred_choice]
     raw_pred_tag = ", ".join(device_pred_conds) if device_pred_conds else pred_info["tag"]
-    st.metric("Current Condition", clean_label(clf_info["label"]), f"{clf_info['conf']*100:.0f}% conf")
+    latest_cond_label = latest.get("label") if using_live and clf_choice == "normal" else clean_label(clf_info["label"])
+    st.metric("Current Condition", latest_cond_label, f"{clf_info['conf']*100:.0f}% conf")
     st.metric("Future Predicted", clean_label(raw_pred_tag), clean_label(effective_pred_choice))
 
     st.divider()
-    st.subheader("Active Actuators")
+    st.subheader("Active Actuators (Latest)")
     if active_autos:
         st.markdown("\n".join(f"* **{name}**" for name in active_autos))
     else:
@@ -354,7 +355,7 @@ with right_col:
 
 st.divider()
 
-# 3. Chart + dropdown + toggleable 10-row table
+# 3. Chart + dropdown + toggleable history table (older data ONLY here)
 view_mode = st.selectbox("Graph View", ["all", "classify", "prediction", "history"], index=0)
 hist_df = pd.DataFrame(history)
 
